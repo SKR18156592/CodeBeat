@@ -14,7 +14,7 @@
 - Lines inside loops show the total for all their passes in one call.
 - Handles nested loops, `if`/`elif`/`else`, `while`, `try`/`except`/`finally`, statements that span several lines, and the expression in a `return`.
 - Returns the function's own result, so it can wrap real code.
-- Tested on Python 3.9 to 3.13.
+- Tested on Python 3.10 to 3.13.
 
 ## Where to get it
 - The source code is currently hosted on GitHub at : https://github.com/SKR18156592/CodeBeat.

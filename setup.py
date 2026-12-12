@@ -8,7 +8,7 @@ setup(
     url='https://github.com/SKR18156592/CodeBeat',
     license='MIT',
     packages=find_packages(exclude=['tests']),
-    python_requires=">=3.9",
+    python_requires=">=3.10",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
 
