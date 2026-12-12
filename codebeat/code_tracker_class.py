@@ -1,180 +1,242 @@
-
-import time
+import ast
 import inspect
-from math import *
-from math import sin,cos,exp
+import math
 import statistics
+import textwrap
+import time
+
+# Names used inside the instrumented function. The prefix keeps them from
+# clashing with the user's own variables.
+_ACC = "_codebeat_acc"      # seconds spent on each statement in this call
+_HITS = "_codebeat_hits"    # how many times each statement ran in this call
+_LAST = "_codebeat_last"    # time of the previous checkpoint
+_PREV = "_codebeat_prev"    # index of the statement that has run since then
+_NOW = "_codebeat_now"
+_CLOCK = "_codebeat_clock"  # time.perf_counter
+_RUNS = "_codebeat_runs"    # list that collects (acc, hits) from every call
+
+
 class code_tracker:
     """
-    Main Module class that tracks the execution time and results of a given function over multiple iterations.
+    Time a function line by line over several runs.
 
     Parameters
     ----------
     function_object : callable
         The function to be tracked.
-    namespace : dict, optional
-        Additional namespace to provide to the function during execution, by default an empty dictionary.
     no_of_iterations : int, optional
-        Number of iterations to run the tracked function, by default 10.
+        How many times to run the function on each call, by default 10.
+    namespace : dict, optional
+        Extra names the function needs when it runs. The function's own
+        module globals are always available.
 
-    Attributes
-    ----------
-    function_object : callable
-        The tracked function.
-    no_of_iterations : int
-        Number of iterations to run the function.
-    namespace : dict
-        Namespace for the function's execution environment.
+    Calling the tracker runs the function ``no_of_iterations`` times, prints
+    a table with the mean and standard deviation of the time spent on each
+    line, and returns the function's result from the last run.
 
-    Methods
-    ----------
-
-    __call__():
-        Calls the tracked function with specified parameters and analyzes the results.
-    get_executable():
-        Generates an executable version of the tracked function.
-    display():
-       displays the result
-    modify_function():
-        modify function by inteserting time.time bt each line
+    Each line's time is the total for one call of the function, so a line
+    inside a loop shows the time of all its passes added together. The
+    timing checkpoints add a little overhead to every line.
     """
-        
-    def __init__(self,function_object,no_of_iterations=10,namespace={}):
-        self.namespace={'time':time,'sin':sin,'cos':cos,'exp':exp}
-        self.function_object=function_object
-        self.no_of_iterations=no_of_iterations
-        self.outputstring=self.modify_function()
-        self.func_name=function_object.__name__
-        self.exec_func=self.get_executable()
-    
+
+    def __init__(self, function_object, no_of_iterations=10, namespace=None):
+        if not callable(function_object):
+            raise TypeError("function_object must be a function")
+        if isinstance(no_of_iterations, bool) or not isinstance(no_of_iterations, int) or no_of_iterations < 1:
+            raise ValueError("no_of_iterations must be a positive integer")
+        self.function_object = function_object
+        self.func_name = function_object.__name__
+        self.no_of_iterations = no_of_iterations
+        self.user_namespace = dict(namespace or {})
+        self.namespace = {}
+        self.results = []
+        self._refresh_namespace()
+        self.outputstring = self.modify_function()
+        self.exec_func = self.get_executable()
+
+    def _refresh_namespace(self):
+        """Fill the run namespace: module globals, closure values, then the user's names."""
+        ns = self.namespace
+        ns.update(self.function_object.__globals__)
+        code = self.function_object.__code__
+        closure = self.function_object.__closure__ or ()
+        for name, cell in zip(code.co_freevars, closure):
+            try:
+                ns[name] = cell.cell_contents
+            except ValueError:  # the enclosing variable has no value yet
+                pass
+        # Earlier versions supplied sin, cos and exp, so code that relies on them still runs.
+        for name in ("sin", "cos", "exp"):
+            ns.setdefault(name, getattr(math, name))
+        ns.update(self.user_namespace)
+        ns[_CLOCK] = time.perf_counter
+        ns.setdefault(_RUNS, [])
+
+    def modify_function(self):
+        """Parse the function and add a timing checkpoint before every statement."""
+        try:
+            source = inspect.getsource(self.function_object)
+        except (OSError, TypeError) as exc:
+            raise ValueError(
+                "CodeBeat needs the function's source code, so it cannot track "
+                "built-ins, functions typed into a plain console or functions made with exec"
+            ) from exc
+        source = textwrap.dedent(source)
+        self.source_lines = source.splitlines()
+        self.first_line = self.function_object.__code__.co_firstlineno
+
+        tree = ast.parse(source)
+        func = tree.body[0]
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.name != self.func_name:
+            raise ValueError("CodeBeat can only track functions defined with def")
+        func.decorator_list = []
+        # The table shows the body, from its first statement to the end.
+        self.body_start = func.body[0].lineno
+        # Include comments and blank lines just above the first statement.
+        while self.body_start - 1 > func.lineno:
+            above = self.source_lines[self.body_start - 2].strip()
+            if above and not above.startswith("#"):
+                break
+            self.body_start -= 1
+
+        self.statements = []  # (index, line number in the parsed source)
+        func.body = self._instrument_body(func.body)
+        n = len(self.statements)
+
+        setup = ast.parse(
+            f"{_ACC} = [0.0] * {n}\n"
+            f"{_HITS} = [0] * {n}\n"
+            f"{_PREV} = -1\n"
+            f"{_LAST} = {_CLOCK}()\n"
+        ).body
+        finish = ast.parse(
+            f"{_NOW} = {_CLOCK}()\n"
+            f"if {_PREV} >= 0:\n"
+            f"    {_ACC}[{_PREV}] += {_NOW} - {_LAST}\n"
+            f"{_RUNS}.append(({_ACC}, {_HITS}))\n"
+        ).body
+        # Everything runs inside try/finally, so the last line that ran,
+        # including a return expression, is timed too.
+        func.body = setup + [ast.Try(body=func.body, handlers=[], orelse=[], finalbody=finish)]
+
+        ast.fix_missing_locations(tree)
+        # Keep the real line numbers, so tracebacks point at the user's file.
+        ast.increment_lineno(tree, self.first_line - 1)
+        self._tree = tree
+        try:
+            return ast.unparse(tree)
+        except AttributeError:  # Python 3.8 has no ast.unparse
+            return ""
+
+    def _checkpoint(self, index, node):
+        """Statements that charge the time since the last checkpoint to the statement before."""
+        code = (
+            f"{_NOW} = {_CLOCK}()\n"
+            f"if {_PREV} >= 0:\n"
+            f"    {_ACC}[{_PREV}] += {_NOW} - {_LAST}\n"
+            f"{_PREV} = {index}\n"
+        )
+        if node is not None:
+            code += f"{_HITS}[{index}] += 1\n"
+        code += f"{_LAST} = {_CLOCK}()\n"
+        stmts = ast.parse(code).body
+        if node is not None:
+            for stmt in stmts:
+                for child in ast.walk(stmt):
+                    ast.copy_location(child, node)
+        return stmts
+
+    def _instrument_body(self, body):
+        new_body = []
+        for node in body:
+            index = len(self.statements)
+            self.statements.append((index, node.lineno))
+            new_body.extend(self._checkpoint(index, node))
+            self._instrument_children(node, index)
+            new_body.append(node)
+        return new_body
+
+    def _instrument_children(self, node, index):
+        # Nested functions and classes run in their own scope, so they are timed
+        # as one statement where they are defined, not line by line.
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        is_loop = isinstance(node, (ast.For, ast.AsyncFor, ast.While))
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if not block or not isinstance(block, list) or not isinstance(block[0], ast.stmt):
+                continue
+            new_block = self._instrument_body(block)
+            if is_loop and field == "body":
+                # Going round the loop again, and the final check that ends it,
+                # is charged to the loop's own line, not to the last line of its body.
+                new_block.extend(self._checkpoint(index, None))
+            setattr(node, field, new_block)
+        for handler in getattr(node, "handlers", None) or []:
+            handler.body = self._instrument_body(handler.body)
+        for case in getattr(node, "cases", None) or []:  # match statements
+            case.body = self._instrument_body(case.body)
+
     def get_executable(self):
-        exec(self.outputstring,self.namespace)
+        filename = inspect.getsourcefile(self.function_object) or "<codebeat>"
+        code = compile(self._tree, filename, "exec")
+        exec(code, self.namespace)
         return self.namespace[self.func_name]
 
-    def __call__(self,*args,**kwargs):
-        self.display(self.exec_func,*args,**kwargs)
-
-
-    def display(self,k,*args,**kwargs):
-        dt1={}
+    def __call__(self, *args, **kwargs):
+        self._refresh_namespace()
+        runs = self.namespace[_RUNS]
+        runs.clear()
+        result = None
         for _ in range(self.no_of_iterations):
-            nf=k(*args,**kwargs)
-            f1 = nf[1]
-            for i,line in enumerate(f1):
-                lst1=[]
-                if i==len(f1)-1:
-                    break
-                lst1.append(f1[i+1][3])
-                if line[1] not in dt1:
-                    dt1[line[1]]=lst1
-                else:
-                    dt1[line[1]]+=lst1 
-                            
-        dtmean={}
-        dtsd={}
-        for key,value in dt1.items():
-            dtmean[key]=statistics.mean(value)
-            dtsd[key]=statistics.stdev(value)
+            result = self.exec_func(*args, **kwargs)
+        self.results = list(runs)
+        runs.clear()
+        self.display(self.results)
+        return result
 
-        dt2={}
-        for key,value in dt1.items():
-            for i in range(10):
-                if str(i) not in dt2:
-                    dt2[str(i)]=value[i]
-                else:
-                    dt2[str(i)]+=value[i]
-        
-        lst=[]
-        for value in dt2.values():
-            lst.append(value)
-        mean_time=statistics.mean(lst)
-        std_time=statistics.stdev(lst)
-    
-        max_len=len("mean_time(in ms)      ")
-        max_word_count=0
-        for line in f1:
-            word_count=len(line[1])
-            if word_count>max_word_count:
-                max_word_count=word_count
-        lst=[]
-        print("="*len("line No")*(max_word_count))
-        for i,line in enumerate(f1):
-            word_count=len(line[1])
-            indent=" "*(max_word_count-word_count) 
-            if i==0:
-                print(f"|> Function Name: fun, #iter:{self.no_of_iterations}, mean_time(in ms):{mean_time*1000:.3f}, std_time(in ms):{std_time*1000:.3f}")
-                print(f"{'='*len('line No')*(max_word_count)} ")
-                print(f"| line No | Line{' '*(word_count-len('Line'))}{indent}| mean_time(in ms){' '*(max_len-len('mean_time(in ms)'))} | std_time(in ms)")
-                print(f"{'='*len('line No')*(max_word_count)} ")    
-            if i==len(f1)-1:
-                print(f"| {i} {(len('line No')-1)*' '}|{line[1]}{indent} | nan{' '*(max_len-len('nan'))} | nan")
-                break
-            t=dtmean[line[1]]*1000
-            nt=f"{t:.3g}"
-            spaces=' '*(max_len-len(nt))
-            # print(f"| {i} {' '*(len('line No')-1)}|{line[1]}{indent} | {nt}{spaces} | {dtsd[line[1]]*1000:.3g}")
-            print(f"| {i} {' '*(len('line No')-1)}|{line[1]}{indent} | {f'{t:.3f}'}{' '*(max_len-len(f'{t:.3f}'))} | {dtsd[line[1]]*1000:.3f}")    
-        print(f"{'-'*len('line No')*(max_word_count)}")
+    def summary(self, results=None):
+        """Per-statement statistics in milliseconds: {line number in the source: (hits, mean, std)}.
 
+        Line numbers count from 1 at the first line of the function's source (the def line
+        or its first decorator).
+        """
+        results = self.results if results is None else results
+        by_line = {}  # statements that share a line (a = 1; b = 2) are added together
+        for index, lineno in self.statements:
+            by_line.setdefault(lineno, []).append(index)
+        stats = {}
+        for lineno, indices in by_line.items():
+            times = [sum(acc[i] for i in indices) * 1000 for acc, _ in results]
+            hits = [max(h[i] for i in indices) for _, h in results]
+            std = statistics.stdev(times) if len(times) > 1 else 0.0
+            stats[lineno] = (statistics.mean(hits), statistics.mean(times), std)
+        return stats
 
-        
-    def modify_function(self):
-        s=inspect.getsource(self.function_object)
-        x = s.split('\n')
-        time_addedlist=[]
-        time_addedlist.append(x[0])
-        y= x[1:-1]
-        i=0
-        indent_lst=[]
-        for l,line in enumerate(y):
-            indent=" " *(len(line)-len(line.lstrip()))
-            indent_lst.append(indent)
-            if i>1:
-                if indent_lst[i]<indent_lst[i-1] and "else" not in line:
-                    time_addedlist.append(f"{indent_lst[i-1]}time_watcher_{i}=time.time()")
-                    time_addedlist.append(f"{indent_lst[i-1]}max_watcher_{i}=max(max_watcher_{i},time_watcher_{i} - time_watcher_{i-1})")
-             
-            if "else" in line:
-                time_addedlist.append(f"{indent_lst[i-1]}time_watcher_{i}=time.time()")
+    def display(self, results):
+        totals = [sum(acc) * 1000 for acc, _ in results]
+        several = len(totals) > 1
+        mean_total = statistics.mean(totals)
+        std_total = f"{statistics.stdev(totals):.3f}" if several else "n/a"
+        stats = self.summary(results)
+
+        body = self.source_lines[self.body_start - 1:]
+        width = max([len("Line")] + [len(line) for line in body])
+        header = f"| line No | {'Line'.ljust(width)} | hits     | mean_time(in ms) | std_time(in ms)"
+        rule = "=" * len(header)
+        print(rule)
+        print(f"|> Function Name: {self.func_name}, #iter:{self.no_of_iterations}, "
+              f"mean_time(in ms):{mean_total:.3f}, std_time(in ms):{std_total}")
+        print(rule)
+        print(header)
+        print(rule)
+        for offset, line in enumerate(body):
+            lineno = self.body_start + offset
+            if lineno in stats:
+                hits, mean, std = stats[lineno]
+                std_text = f"{std:.3f}" if several else "n/a"
+                print(f"| {str(offset).ljust(7)} | {line.ljust(width)} | {f'{hits:g}'.ljust(8)} | {f'{mean:.3f}'.ljust(16)} | {std_text}")
             else:
-                time_addedlist.append(f"{indent}time_watcher_{i}=time.time()")
-            if i==0:
-                 time_addedlist.append(f"{indent}max_watcher_{i}=time.time()")
-    
-    
-    
-            if i>0:
-                if "else" in line:
-                    time_addedlist.append(f"{indent_lst[i-1]}max_watcher_{i}=max(max_watcher_{i},time_watcher_{i} - time_watcher_{i-1})")
-                else:  
-                    time_addedlist.append(f"{indent}max_watcher_{i}=max(max_watcher_{i},time_watcher_{i} - time_watcher_{i-1})")  
-            time_addedlist.append(line)
-            i+=1 
-        for j in range(len(y)+1):
-            indent=" " *(len(y[0])-len(y[0].lstrip()))
-            time_addedlist.insert(1,f"{indent}time_watcher_{len(y)-j}=0")
-            time_addedlist.insert(1,f"{indent}max_watcher_{len(y)-j}=0")
-        # if "return" not in y[-1]:
-        #     time_addedlist.append(f"{indent}t{i}=time.time()")
-        #     time_addedlist.append(f"{indent}print(t{i}-t{i-1})") 
-        d=',['
-        for a,line in enumerate(y):
-            d+=f"({a},'{line}',time_watcher_{a},max_watcher_{a})"
-            if a<len(y)-1:
-                d+=','
-        d+=']'
-        time_addedlist[-1]+=d   
-    
-        return "\n".join(time_addedlist) 
-    
-
-
-    
-
-
-
-        
-        
-
-
-    
+                # Blank lines, comments and the rest of a statement that spans several lines.
+                print(f"| {str(offset).ljust(7)} | {line.ljust(width)} | {'':8} | {'':16} |")
+        print("-" * len(header))
